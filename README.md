@@ -1,6 +1,6 @@
 # Garmin Coach MCP
 
-Servidor MCP que conecta Garmin Connect con Claude y ChatGPT — 137 herramientas, datos en tiempo real · by AlejandrLucena
+Servidor MCP que conecta Garmin Connect con Claude y ChatGPT — 141 herramientas, datos en tiempo real · by AlejandrLucena
 
 ---
 
@@ -209,6 +209,7 @@ python server.py              # → http://localhost:8000
 | `GARMIN_LANGUAGE` | `es` | Idioma de traducciones |
 | `CACHE_MINUTES` | `30` | Minutos entre refresco de caché |
 | `ACTIVITY_LIMIT` | `8` | Límite de actividades en caché |
+| `STRYD_CP_W` | _(vacío)_ | Tu potencia crítica (CP) en vatios para las herramientas de Stryd. Cada llamada puede pisarla con `cp_w`. Sin ella no se calculan % de CP ni factor de intensidad; el CP que guarda el FIT no se usa |
 
 ---
 
@@ -246,7 +247,7 @@ El visualizador [garmin-laps](https://github.com/Alejandrlucena/garmin-laps) tie
 
 ---
 
-## Herramientas MCP (137)
+## Herramientas MCP (141)
 
 ### Snapshot y caché
 `get_day_snapshot` · `get_cached_snapshot` · `get_raw_sources` · `refresh_snapshot` · `get_window_rollup`
@@ -289,6 +290,15 @@ El visualizador [garmin-laps](https://github.com/Alejandrlucena/garmin-laps) tie
 - `get_recovery_hr`: FC de recuperación (caída de ppm a los 2 min) de hasta 10 actividades por ID. Con `include_end_hr` añade `last_lap_avg_hr`, `end_hr_reliable` (última vuelta ≤ 30 s) y `hr_at_2min` (FC final − caída; `null` si no es fiable).
 - `get_recovery_hr_trend`: lo mismo para un rango de fechas, de más antigua a más reciente, con la media (máx. 60 actividades).
 
+### Stryd (potencia y dinámica de carrera, desde el FIT)
+El data field de Stryd guarda sus métricas en el FIT de Garmin como *developer fields*; el resumen de actividad de Garmin Connect no las trae. Estas herramientas las leen del FIT original, calculan en el servidor y devuelven solo cifras. Si una carrera no lleva Stryd (data field no activo o pod sin conectar), devuelven `has_stryd: false` con un aviso, nunca ceros. Ground Time y oscilación vertical se toman siempre de Stryd; si Stryd no los trae, del reloj, y la fuente va indicada (`stryd`, `garmin` o `mixta`).
+- `get_stryd_summary`: potencia media, normalizada y máxima, W/kg, Form Power (W y % de la potencia), Leg Spring Stiffness, Air Power, Impact Loading Rate, Ground Time, oscilación vertical, pot/FC y desacople potencia/FC (2.ª mitad frente a 1.ª). Con CP fijado añade % de CP y factor de intensidad.
+- `get_stryd_laps`: lo mismo por vuelta, más la potencia de vuelta que guarda Stryd.
+- `get_stryd_trends`: serie por carrera en un rango (máx. 60). Con `ritmo_min_s_km` y `ritmo_max_s_km` compara solo los tramos dentro de esa banda de ritmo (a ritmo igual).
+- `get_power_curve`: mejor potencia media a 5 s, 10 s, 30 s, 1, 3, 5, 10, 20, 30 y 60 min con la actividad de cada marca, y una estimación de CP y W' (regresión trabajo-tiempo con las marcas de 3-20 min; solo fiable si hubo esfuerzos máximos).
+
+Los FIT ya parseados se cachean en `/data/stryd_cache` (el volumen), así que solo la primera consulta de cada carrera descarga el FIT.
+
 ### Herramientas que escriben en tu cuenta de Garmin
 `set_activity_name` · `set_activity_description` · `set_activity_type` · `set_perceived_effort` · `set_activity_feel` · `add_gear_to_activity` · `remove_gear_from_activity` · `schedule_workout` · `unschedule_workout` · `schedule_workouts` · `unschedule_workouts` · `reschedule_workout` · `create_running_workout` · `update_running_workout` · `delete_workout` · `delete_workouts` · `upload_activity` · `add_weigh_in` · `delete_weigh_in` · `delete_weigh_ins` · `set_gear_default`
 
@@ -311,7 +321,8 @@ python -m pytest tests -q      # sin red: usan una API de Garmin simulada
 | Archivo | Descripción |
 |---------|-------------|
 | `server.py` | Servidor principal — tools MCP + endpoints HTTP |
-| `tests/` | Tests con `pytest` y una API simulada (herramientas de análisis, portadas y FC de recuperación) |
+| `stryd.py` | Parseo y cálculos de los datos de Stryd del FIT (módulo puro, lo importa `server.py`) |
+| `tests/` | Tests con `pytest` y una API simulada (herramientas de análisis, portadas, FC de recuperación y Stryd; los de Stryd generan FIT binarios con developer fields) |
 | `login_once.py` | Script para autenticar y generar tokens locales |
 | `requirements.txt` | Dependencias Python |
 | `Dockerfile` | Imagen para desplegar (Easypanel, Docker, VPS) |
