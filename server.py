@@ -11178,6 +11178,196 @@ def get_recovery_hr_trend(
     }
 # === COMPACT ANALYSIS TOOLS END ===
 
+# === STRYD TOOLS START ===
+# Datos de Stryd (potencia, Form Power, LSS, Air Power, ILR, Ground Time, oscilación vertical) que el data field de Stryd
+# guarda como developer fields en el FIT. La lógica vive en stryd.py (pura, con tests); aquí solo se descarga y se expone.
+# Si una actividad no lleva Stryd, las herramientas lo dicen (has_stryd=false) y no devuelven ceros.
+import sys as _sys
+
+_STRYD_DIR = str(Path(__file__).resolve().parent)
+if _STRYD_DIR not in _sys.path:
+    _sys.path.insert(0, _STRYD_DIR)
+import stryd as _stryd  # noqa: E402
+
+_STRYD_CACHE_DIR = RAILWAY_VOLUME_ROOT / "stryd_cache"
+_STRYD_MEM: dict[int, dict[str, Any]] = {}
+_STRYD_MEM_MAX = 16
+
+
+def _stryd_cp(cp_w: float | None) -> float | None:
+    """CP en vatios que fija Pablo: parámetro de la llamada o variable de entorno STRYD_CP_W. Nunca el del FIT."""
+    if cp_w is not None:
+        if cp_w <= 0:
+            raise ValueError("cp_w debe ser > 0.")
+        return float(cp_w)
+    try:
+        v = float(os.getenv("STRYD_CP_W", "").strip())
+    except ValueError:
+        return None
+    return v if v > 0 else None
+
+
+def _stryd_parsed(activity_id: int) -> dict[str, Any]:
+    """FIT parseado de una actividad. Las actividades no cambian: caché en memoria y en disco (/data/stryd_cache)."""
+    cached = _STRYD_MEM.get(activity_id) or _stryd.cache_load(_STRYD_CACHE_DIR, activity_id)
+    if cached is None:
+        with FETCH_LOCK:
+            api = _get_api()
+            raw = api.download_activity(int(activity_id), dl_fmt=Garmin.ActivityDownloadFormat.ORIGINAL)
+        if not raw:
+            raise RuntimeError(f"Garmin no devolvió FIT para la actividad {activity_id}.")
+        cached = _stryd.parse_fit_bytes(_coach_fit_bytes(bytes(raw)))
+        _stryd.cache_store(_STRYD_CACHE_DIR, activity_id, cached)
+    if activity_id not in _STRYD_MEM and len(_STRYD_MEM) >= _STRYD_MEM_MAX:
+        _STRYD_MEM.pop(next(iter(_STRYD_MEM)))
+    _STRYD_MEM[activity_id] = cached
+    return cached
+
+
+def _stryd_runs(start_date: str, end_date: str | None) -> tuple[list[dict[str, Any]], int]:
+    start, end = _coach_parse_range(start_date, end_date or _today_local().isoformat())
+    acts = [a for a in _ca_list_activities(start.isoformat(), end.isoformat()) if _ca_is_running(a)]
+    acts.sort(key=lambda a: str(a.get("startTimeLocal") or ""))
+    if not acts:
+        raise RuntimeError(f"Sin carreras entre {start_date} y {end_date}.")
+    skipped = max(0, len(acts) - _CA_MAX_ACTIVITIES)
+    return acts[-_CA_MAX_ACTIVITIES:], skipped
+
+
+@mcp.tool
+def get_stryd_summary(activity_id: str, cp_w: float | None = None) -> dict:
+    """Resumen de Stryd de UNA actividad, calculado desde el FIT: potencia media/normalizada/máxima, W/kg, Form Power
+    (W y % de la potencia), Leg Spring Stiffness, Air Power, Impact Loading Rate, Ground Time y oscilación vertical
+    (siempre de Stryd; si Stryd no los trae, del reloj, y se indica la fuente), pot/FC y desacople potencia/FC
+    (2ª mitad frente a 1ª; negativo = pierdes eficiencia). Con CP (cp_w o variable STRYD_CP_W) añade % de CP y factor de
+    intensidad. Si la actividad no lleva Stryd devuelve has_stryd=false con aviso. El CP que guarda el FIT sale aparte
+    (cp_fit_w) y NO es fiable sin membresía de Stryd.
+    """
+    p = _stryd_parsed(int(activity_id))
+    out = _stryd.summary(p, _stryd_cp(cp_w))
+    out["activity_id"] = str(activity_id)
+    return out
+
+
+@mcp.tool
+def get_stryd_laps(activity_id: str) -> dict:
+    """Stryd por vuelta de UNA actividad: potencia de la vuelta (la que guarda Stryd y la recalculada desde los records),
+    ritmo, FC, pot/FC, Form Power, LSS, Air Power, ILR, Ground Time y oscilación vertical (Stryd, con el reloj como
+    respaldo y la fuente indicada). Pensada para comparar planificado vs. ejecutado en series y tiradas. Si la actividad no
+    lleva Stryd devuelve has_stryd=false con aviso."""
+    p = _stryd_parsed(int(activity_id))
+    out = _stryd.laps(p)
+    out["activity_id"] = str(activity_id)
+    return out
+
+
+@mcp.tool
+def get_stryd_trends(
+    start_date: str,
+    end_date: str | None = None,
+    ritmo_min_s_km: float | None = None,
+    ritmo_max_s_km: float | None = None,
+    min_segundos: int = 300,
+) -> dict:
+    """Serie por carrera (ordenada por fecha) de potencia media, FC, pot/FC, Form Power, LSS, Air Power, ILR, Ground Time y
+    oscilación vertical. Para ver adaptación real compara a ritmo igual: ritmo_min_s_km y ritmo_max_s_km (s/km, p. ej.
+    330 y 350 para 5:30-5:50) restringen cada carrera a los records dentro de esa banda; las carreras con menos de
+    min_segundos (300 por defecto) dentro de la banda se omiten. Las carreras sin Stryd salen en sin_stryd, sin valores.
+    Máximo 60 carreras (las más recientes). Las descargas se cachean: la primera llamada sobre un rango largo tarda."""
+    if ritmo_min_s_km is not None and ritmo_max_s_km is not None and ritmo_min_s_km >= ritmo_max_s_km:
+        raise ValueError("ritmo_min_s_km (más rápido) debe ser menor que ritmo_max_s_km (más lento).")
+    acts, skipped = _stryd_runs(start_date, end_date)
+    rows: list[dict[str, Any]] = []
+    sin_stryd: list[dict[str, Any]] = []
+    fuera_de_banda: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for a in acts:
+        aid = a.get("activityId")
+        try:
+            p = _stryd_parsed(int(aid))
+        except Exception as exc:
+            errors.append({"activity_id": aid, "date": _ca_day(a), "error": str(exc)})
+            continue
+        info = {"activity_id": aid, "date": _ca_day(a), "name": a.get("activityName")}
+        if not p["has_stryd"]:
+            sin_stryd.append(info)
+            continue
+        row = _stryd.trend_row(p, ritmo_min_s_km, ritmo_max_s_km, float(min_segundos))
+        if row is None:
+            fuera_de_banda.append(info)
+            continue
+        dist = _ca_num(a.get("distance"))
+        rows.append({**info, "km": round(dist / 1000, 2) if dist else None, **row})
+    out: dict[str, Any] = {
+        "start_date": start_date, "end_date": end_date or _today_local().isoformat(),
+        "banda_ritmo_s_km": [ritmo_min_s_km, ritmo_max_s_km] if (ritmo_min_s_km or ritmo_max_s_km) else None,
+        "carreras_con_stryd": len(rows), "carreras": rows,
+    }
+    if sin_stryd:
+        out["sin_stryd"] = sin_stryd
+    if fuera_de_banda:
+        out["sin_tiempo_suficiente_en_la_banda"] = fuera_de_banda
+    if errors:
+        out["errors"] = errors
+    if skipped:
+        out["omitidas_por_limite"] = skipped
+    if not rows and not errors:
+        out["aviso"] = _stryd.NO_STRYD if sin_stryd and not fuera_de_banda else "Ninguna carrera con Stryd cumple el filtro."
+    return out
+
+
+@mcp.tool
+def get_power_curve(start_date: str, end_date: str | None = None, cp_w: float | None = None) -> dict:
+    """Curva de potencia (mejor potencia media sostenida) de tus carreras con Stryd en el rango, a 5 s, 10 s, 30 s, 1, 3, 5,
+    10, 20, 30 y 60 min, con la actividad donde se logró cada marca. Incluye cp_estimado (CP y W' por regresión
+    trabajo-tiempo con las marcas de 3-20 min): solo es fiable si hubo esfuerzos máximos a esas duraciones; si el ajuste no
+    es plausible devuelve cp_w=null con el motivo. No sustituye al CP que fijas tú (cp_w o STRYD_CP_W), que solo se usa para
+    dar el % de CP de cada marca. Las carreras sin Stryd se ignoran (sin_stryd). Máximo 60 carreras (las más recientes)."""
+    cp = _stryd_cp(cp_w)
+    acts, skipped = _stryd_runs(start_date, end_date)
+    best: dict[int, tuple[float, dict[str, Any]]] = {}
+    sin_stryd: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    used = 0
+    for a in acts:
+        aid = a.get("activityId")
+        try:
+            p = _stryd_parsed(int(aid))
+        except Exception as exc:
+            errors.append({"activity_id": aid, "date": _ca_day(a), "error": str(exc)})
+            continue
+        info = {"activity_id": aid, "date": _ca_day(a), "name": a.get("activityName")}
+        if not p["has_stryd"]:
+            sin_stryd.append(info)
+            continue
+        used += 1
+        for d, v in _stryd.power_curve(p).items():
+            if d not in best or v > best[d][0]:
+                best[d] = (v, info)
+    if not best:
+        raise RuntimeError("Ninguna carrera del rango trae potencia de Stryd." + (f" Errores: {errors}" if errors else ""))
+    marks = []
+    for d in sorted(best):
+        v, info = best[d]
+        row = {"duracion_s": d, "potencia_w": round(v, 1), **info}
+        if cp:
+            row["pct_cp"] = round(100.0 * v / cp, 1)
+        marks.append(row)
+    out: dict[str, Any] = {
+        "start_date": start_date, "end_date": end_date or _today_local().isoformat(),
+        "carreras_con_stryd": used, "marcas": marks,
+        "cp_estimado": _stryd.estimate_cp({d: v for d, (v, _) in best.items()}),
+        "cp_fijado_w": cp,
+    }
+    if sin_stryd:
+        out["sin_stryd"] = sin_stryd
+    if errors:
+        out["errors"] = errors
+    if skipped:
+        out["omitidas_por_limite"] = skipped
+    return out
+# === STRYD TOOLS END ===
+
 
 # === PORTED TOOLS (Taxuspt/garmin_mcp) START ===
 # Herramientas portadas desde github.com/Taxuspt/garmin_mcp (MIT) y adaptadas al estilo de este servidor:
