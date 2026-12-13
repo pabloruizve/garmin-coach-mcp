@@ -324,14 +324,21 @@ def laps(p: dict[str, Any]) -> dict[str, Any]:
         s = stats(p, lo, hi, w=w) if hi > lo else {}
         dist = lap["dist"]
         timer = lap["timer"] or lap["elapsed"]
-        rows.append({
+        row = {
             "vuelta": i, "tipo": lap["intensity"],
             "km": _r(dist / 1000.0, 2) if dist is not None else None,
             "duracion_s": _r(timer, 0),
             "ritmo_s_km": _r(timer / (dist / 1000.0), 0) if dist and dist > 0 and timer else None,
             "potencia_lap_fit_w": lap["lap_power"],
             **s,
-        })
+        }
+        # Stryd escribe valores absurdos en vueltas muy cortas (p. ej. 4834 W en una de 4 s): se descartan
+        # si se alejan más de un 50 % de la potencia recalculada desde los records.
+        lp, calc = row["potencia_lap_fit_w"], row.get("potencia_media_w")
+        if lp is not None and calc and abs(lp - calc) > 0.5 * calc:
+            row["potencia_lap_fit_w"] = None
+            row["potencia_lap_fit_descartada_w"] = lp
+        rows.append(row)
     return {"has_stryd": True, "laps": rows}
 
 
@@ -385,5 +392,9 @@ def estimate_cp(best: dict[int, float]) -> dict[str, Any]:
     if cp <= 0 or not 0 <= wp <= 60000:
         return {"cp_w": None, "motivo": f"Ajuste no plausible (CP={cp:.0f} W, W'={wp:.0f} J): no hubo esfuerzos máximos.",
                 "duraciones_usadas_s": [d for d, _ in pts]}
-    return {"cp_w": _r(cp, 0), "w_prima_j": _r(wp, 0), "r2": _r(r2, 3), "duraciones_usadas_s": [d for d, _ in pts],
-            "aviso": "Estimación a partir de tus mejores marcas del rango; solo fiable si hubo esfuerzos máximos a esas duraciones."}
+    out = {"cp_w": _r(cp, 0), "w_prima_j": _r(wp, 0), "r2": _r(r2, 3), "duraciones_usadas_s": [d for d, _ in pts],
+           "aviso": "Estimación a partir de tus mejores marcas del rango; solo fiable si hubo esfuerzos máximos a esas duraciones."}
+    if wp < 10000:
+        out["aviso_w_prima"] = ("W' bajo (< 10 kJ): suele pasar cuando las marcas de 5-20 min salen de un mismo esfuerzo largo "
+                                "(una carrera) y no de máximos de cada duración. Lee el CP como la potencia sostenida de ese esfuerzo.")
+    return out

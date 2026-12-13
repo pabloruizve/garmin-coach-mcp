@@ -223,6 +223,14 @@ def test_laps_split_by_time_and_use_fit_lap_power():
     assert rows[0]["km"] == 0.18 and rows[0]["ritmo_s_km"] == 333 and rows[0]["fc_media"] == 140
 
 
+def test_absurd_fit_lap_power_is_discarded():
+    p = stryd.parse_fit_bytes(make_fit())
+    p["laps"][0]["lap_power"] = 4834.0                      # caso real: vuelta de 4 s con 4834 W
+    rows = stryd.laps(p)["laps"]
+    assert rows[0]["potencia_lap_fit_w"] is None and rows[0]["potencia_lap_fit_descartada_w"] == 4834.0
+    assert rows[1]["potencia_lap_fit_w"] == 260 and "potencia_lap_fit_descartada_w" not in rows[1]
+
+
 def test_trend_row_pace_band():
     # 1ª mitad a 5:00/km (3,333 m/s), 2ª a 6:00/km (2,778 m/s)
     def speeds(p):
@@ -265,6 +273,9 @@ def test_estimate_cp_recovers_known_model():
     best = {d: cp + wp / d for d in (180, 300, 600, 1200)}
     e = stryd.estimate_cp(best)
     assert e["cp_w"] == pytest.approx(250, abs=1) and e["w_prima_j"] == pytest.approx(20000, abs=50) and e["r2"] == 1.0
+    assert "aviso_w_prima" not in e
+    low = stryd.estimate_cp({d: 296.0 + 5800.0 / d for d in (180, 300, 600, 1200)})
+    assert low["cp_w"] == pytest.approx(296, abs=1) and "aviso_w_prima" in low
 
 
 def test_estimate_cp_rejects_implausible_and_short_input():
