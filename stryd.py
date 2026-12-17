@@ -31,6 +31,8 @@ _REC_DEV = {
     "Ground Time": "gct", "Vertical Oscillation": "vo", "Impact Loading Rate": "ilr",
     "Stryd Temperature": "temp", "Stryd Humidity": "hum",
 }
+_INTENSITY = {0: "active", 1: "rest", 2: "warmup", 3: "cooldown", 4: "recovery", 5: "interval", 6: "other"}
+MIN_MOVING_SPEED = 0.5    # m/s: por debajo, el corredor está parado (la app de Stryd también cuenta solo "tiempo en movimiento")
 _SERIES = ["hr", "spd", "power", "form", "lss", "air", "gct", "vo", "gct_g", "vo_g", "ilr", "temp", "hum"]
 # ≤ 0 no es una medida válida (el pod devuelve 0 mientras no detecta pisada)
 _POSITIVE_ONLY = {"hr", "lss", "gct", "vo", "gct_g", "vo_g", "ilr"}
@@ -86,7 +88,7 @@ def parse_messages(messages: Iterable[tuple[str, dict[str, Any]]]) -> dict[str, 
                 "elapsed": _n(v.get("total_elapsed_time")),
                 "timer": _n(v.get("total_timer_time")),
                 "dist": _n(v.get("total_distance")),
-                "intensity": v.get("intensity"),
+                "intensity": _INTENSITY.get(v.get("intensity"), v.get("intensity")) if isinstance(v.get("intensity"), int) else v.get("intensity"),
                 "lap_power": _n(v.get("Lap Power")),
             })
         elif mtype == "session":
@@ -232,9 +234,11 @@ def _index_range(p: dict, start: float, end: float) -> tuple[int, int]:
 
 def stats(p: dict[str, Any], lo: int = 0, hi: int | None = None, sel: list[bool] | None = None,
           w: list[float] | None = None) -> dict[str, Any]:
-    """Medias ponderadas por tiempo de un tramo [lo, hi) de records."""
+    """Medias ponderadas por tiempo de un tramo [lo, hi) de records, solo con el corredor en movimiento."""
     hi = len(p["t"]) if hi is None else hi
     w = w if w is not None else _weights(p["t"])
+    # solo en movimiento: los segundos parados (semáforo, fin de vuelta) tienen potencia ~0 y GCT enorme y falsean las medias
+    sel = [(sel is None or sel[i]) and (p["spd"][i] is None or p["spd"][i] >= MIN_MOVING_SPEED) for i in range(len(p["t"]))]
     pw, dur = _wmean(p, w, "power", lo, hi, sel)
     hr, _ = _wmean(p, w, "hr", lo, hi, sel)
     spd, _ = _wmean(p, w, "spd", lo, hi, sel)

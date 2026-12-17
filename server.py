@@ -11236,7 +11236,8 @@ def _stryd_runs(start_date: str, end_date: str | None) -> tuple[list[dict[str, A
 
 @mcp.tool
 def get_stryd_summary(activity_id: str, cp_w: float | None = None) -> dict:
-    """Resumen de Stryd de UNA actividad, calculado desde el FIT: potencia media/normalizada/máxima, W/kg, Form Power
+    """Resumen de Stryd de UNA actividad, calculado desde el FIT (medias solo en movimiento, como la app de Stryd; los segundos
+    parados no cuentan): potencia media/normalizada/máxima, W/kg, Form Power
     (W y % de la potencia), Leg Spring Stiffness, Air Power, Impact Loading Rate, Ground Time y oscilación vertical
     (siempre de Stryd; si Stryd no los trae, del reloj, y se indica la fuente), pot/FC y desacople potencia/FC
     (2ª mitad frente a 1ª; negativo = pierdes eficiencia). Con CP (cp_w o variable STRYD_CP_W) añade % de CP y factor de
@@ -11251,7 +11252,7 @@ def get_stryd_summary(activity_id: str, cp_w: float | None = None) -> dict:
 
 @mcp.tool
 def get_stryd_laps(activity_id: str) -> dict:
-    """Stryd por vuelta de UNA actividad: potencia de la vuelta (la que guarda Stryd y la recalculada desde los records),
+    """Stryd por vuelta de UNA actividad (medias solo en movimiento): potencia de la vuelta (la que guarda Stryd y la recalculada desde los records),
     ritmo, FC, pot/FC, Form Power, LSS, Air Power, ILR, Ground Time y oscilación vertical (Stryd, con el reloj como
     respaldo y la fuente indicada). Pensada para comparar planificado vs. ejecutado en series y tiradas. Si la actividad no
     lleva Stryd devuelve has_stryd=false con aviso."""

@@ -79,7 +79,7 @@ class Fit:
         return hdr + self.body + struct.pack("<H", _crc16(hdr + self.body))
 
 
-def make_fit(n=120, with_stryd=True, stryd_ground_vo=True, power_fn=None, hr=140, speed=3.0, lap_s=60):
+def make_fit(n=120, with_stryd=True, stryd_ground_vo=True, power_fn=None, hr=140, speed=3.0, lap_s=60, lap_intensity=0):
     power_fn = power_fn or (lambda i: 250)
     f = Fit()
     f.msg(0, [(0, ENUM)], values=[4])  # file_id: activity
@@ -128,7 +128,7 @@ def make_fit(n=120, with_stryd=True, stryd_ground_vo=True, power_fn=None, hr=140
     lap_fields = [(253, U32), (2, U32), (7, U32), (8, U32), (9, U32), (23, ENUM)]
     nl = n // lap_s
     for k in range(nl):
-        vals = [T0 + (k + 1) * lap_s, T0 + k * lap_s, lap_s * 1000, lap_s * 1000, int(lap_s * speed * 100), 0]
+        vals = [T0 + (k + 1) * lap_s, T0 + k * lap_s, lap_s * 1000, lap_s * 1000, int(lap_s * (speed if not callable(speed) else 3.0) * 100), lap_intensity]
         if with_stryd:
             vals.append(250 + 10 * k)
         if k == 0:
@@ -143,7 +143,8 @@ def make_fit(n=120, with_stryd=True, stryd_ground_vo=True, power_fn=None, hr=140
 
 
 def _rec_values(i, power_fn, hr, speed, with_stryd, ground_vo):
-    v = [T0 + i, hr, int(speed * 1000), 2570, 812]  # reloj: stance 257,0 ms (escala 10); vo 81,2 mm (escala 10)
+    sp = speed(i) if callable(speed) else speed
+    v = [T0 + i, hr, int(sp * 1000), 2570, 812]  # reloj: stance 257,0 ms (escala 10); vo 81,2 mm (escala 10)
     if with_stryd:
         v += [power_fn(i), 74, 10.25, 5, 45, 45, 12]
         if ground_vo:
@@ -221,6 +222,26 @@ def test_laps_split_by_time_and_use_fit_lap_power():
     assert [r["potencia_media_w"] for r in rows] == [240, 260]
     assert [r["potencia_lap_fit_w"] for r in rows] == [250, 260]
     assert rows[0]["km"] == 0.18 and rows[0]["ritmo_s_km"] == 333 and rows[0]["fc_media"] == 140
+
+
+def test_stopped_seconds_do_not_dilute_averages():
+    # caso real (vuelta 14 del 16-dic): 6 s parados al final bajaban 308 W a 302 W y el ritmo de 4:37 a 4:44
+    def speed(i):
+        return 0.0 if i >= 114 else 3.6
+    def power(i):
+        return 5 if i >= 114 else 308
+    p = stryd.parse_fit_bytes(make_fit(power_fn=power, speed=speed, lap_s=120))
+    row = stryd.laps(p)["laps"][0]
+    assert row["potencia_media_w"] == 308 and row["ritmo_s_km"] == 278
+    assert row["segundos_con_potencia"] == 114
+    s = stryd.summary(p)
+    assert s["potencia_media_w"] == 308 and s["ground_time_ms"] == 280
+
+
+def test_lap_intensity_names():
+    for code, name in [(0, "active"), (1, "rest"), (2, "warmup"), (3, "cooldown"), (4, "recovery"), (5, "interval")]:
+        p = stryd.parse_fit_bytes(make_fit(lap_intensity=code))
+        assert p["laps"][0]["intensity"] == name
 
 
 def test_absurd_fit_lap_power_is_discarded():
