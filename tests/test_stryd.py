@@ -492,3 +492,16 @@ def test_tool_power_curve_without_any_stryd(srv, env, monkeypatch):
          "activityType": {"typeId": 1, "typeKey": "running"}}])
     with pytest.raises(RuntimeError, match="Ninguna carrera"):
         _fn(srv.get_power_curve)("2026-12-01", "2026-12-13")
+
+
+def test_paused_timer_gap_does_not_weigh_in_averages():
+    # el reloj se para 6 s entre dos records: el record previo pesa 1 s, no 6 (caso de la vuelta 14 del 16-dic)
+    assert stryd._weights([0.0, 1.0, 7.0, 8.0]) == [1.0, 1.0, 1.0, 1.0]
+    assert stryd._weights([0.0, 1.0, 3.0, 4.0]) == [1.0, 2.0, 1.0, 1.0]   # un hueco corto (2 s) sí cuenta
+    n = 20
+    p = {k: [None] * n for k in stryd._SERIES}
+    p["t"] = [float(i) for i in range(10)] + [float(i + 6) for i in range(10, n)]
+    p["spd"] = [3.0] * n
+    p["power"] = [100.0] * 10 + [300.0] * 10   # el último record antes de la pausa (100 W) no debe pesar 6 s
+    s = stryd.stats(p)
+    assert s["segundos_con_potencia"] == 20 and s["potencia_media_w"] == 200.0
