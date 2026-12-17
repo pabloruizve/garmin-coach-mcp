@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 CACHE_VERSION = 2
+PAUSE_GAP_S = 3.0         # un hueco mayor entre records es una pausa del reloj (timer parado): ese tiempo no cuenta en las medias
 MAX_GAP_S = 10.0          # un hueco mayor entre records es una pausa: no se rellena ni pesa más de esto
 MIN_STRYD_SAMPLES = 30    # samples con potencia > 0 para considerar que la actividad lleva Stryd
 CURVE_DURATIONS = [5, 10, 30, 60, 180, 300, 600, 1200, 1800, 3600]
@@ -147,7 +148,8 @@ def cache_store(cache_dir: Path, activity_id: int, parsed: dict[str, Any]) -> No
 
 def _weights(t: list[float]) -> list[float]:
     n = len(t)
-    return [min(max(t[i + 1] - t[i], 0.0), MAX_GAP_S) if i + 1 < n else 1.0 for i in range(n)]
+    # Con el reloj en pausa no hay records: el hueco no es esfuerzo. Un record antes de una pausa pesa 1 s, no el hueco.
+    return [(g if 0.0 < (g := t[i + 1] - t[i]) <= PAUSE_GAP_S else 1.0) if i + 1 < n else 1.0 for i in range(n)]
 
 
 def _wmean(p: dict, w: list[float], key: str, lo: int, hi: int, sel: list[bool] | None = None,
