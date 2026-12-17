@@ -79,7 +79,7 @@ class Fit:
         return hdr + self.body + struct.pack("<H", _crc16(hdr + self.body))
 
 
-def make_fit(n=120, with_stryd=True, stryd_ground_vo=True, power_fn=None, hr=140, speed=3.0, lap_s=60, lap_intensity=0):
+def make_fit(n=120, with_stryd=True, stryd_ground_vo=True, power_fn=None, hr=140, speed=3.0, lap_s=60, lap_intensity=0, stryd_cad=90):
     power_fn = power_fn or (lambda i: 250)
     f = Fit()
     f.msg(0, [(0, ENUM)], values=[4])  # file_id: activity
@@ -105,6 +105,8 @@ def make_fit(n=120, with_stryd=True, stryd_ground_vo=True, power_fn=None, hr=140
         fdesc(9, 136, "Leg Spring Stiffness", "kN/m")
         fdesc(11, 2, "Air Power", "Watts")
         fdesc(24, 2, "Impact Loading Rate", "bw/sec")
+        if stryd_cad:
+            fdesc(2, 2, "Cadence", "RPM", 20, 4)
         fdesc(15, 2, "Stryd Humidity", "%")
         fdesc(16, 1, "Stryd Temperature", "c", 20, 13)
         if stryd_ground_vo:
@@ -114,15 +116,15 @@ def make_fit(n=120, with_stryd=True, stryd_ground_vo=True, power_fn=None, hr=140
         fdesc(99, 132, "CP", "Watts", 18)
         fdesc(17, 2, "Weight", "kg", 18)
 
-    rec_fields = [(253, U32), (3, U8), (73, U32), (41, U16), (39, U16)]
+    rec_fields = [(253, U32), (3, U8), (73, U32), (41, U16), (39, U16), (4, U8)]
     dev = []
     if with_stryd:
-        dev = [(0, U16), (8, U16), (9, F32), (11, U8), (24, U8), (15, U8), (16, S8)]
+        dev = [(0, U16), (8, U16), (9, F32), (11, U8), (24, U8), (15, U8), (16, S8)] + ([(2, U8)] if stryd_cad else [])
         if stryd_ground_vo:
             dev += [(3, U16), (4, F32)]
-    lt, sizes = f.msg(20, rec_fields, dev, values=_rec_values(0, power_fn, hr, speed, with_stryd, stryd_ground_vo))
+    lt, sizes = f.msg(20, rec_fields, dev, values=_rec_values(0, power_fn, hr, speed, with_stryd, stryd_ground_vo, stryd_cad))
     for i in range(1, n):
-        f.data(lt, sizes, _rec_values(i, power_fn, hr, speed, with_stryd, stryd_ground_vo))
+        f.data(lt, sizes, _rec_values(i, power_fn, hr, speed, with_stryd, stryd_ground_vo, stryd_cad))
 
     lap_dev = [(10, U16)] if with_stryd else []
     lap_fields = [(253, U32), (2, U32), (7, U32), (8, U32), (9, U32), (23, ENUM)]
@@ -142,11 +144,11 @@ def make_fit(n=120, with_stryd=True, stryd_ground_vo=True, power_fn=None, hr=140
     return f.bytes()
 
 
-def _rec_values(i, power_fn, hr, speed, with_stryd, ground_vo):
+def _rec_values(i, power_fn, hr, speed, with_stryd, ground_vo, stryd_cad):
     sp = speed(i) if callable(speed) else speed
-    v = [T0 + i, hr, int(sp * 1000), 2570, 812]  # reloj: stance 257,0 ms (escala 10); vo 81,2 mm (escala 10)
+    v = [T0 + i, hr, int(sp * 1000), 2570, 812, 88]  # reloj: stance 257,0 ms (escala 10); vo 81,2 mm (escala 10)
     if with_stryd:
-        v += [power_fn(i), 74, 10.25, 5, 45, 45, 12]
+        v += [power_fn(i), 74, 10.25, 5, 45, 45, 12] + ([stryd_cad] if stryd_cad else [])
         if ground_vo:
             v += [280, 5.625]
     return v
@@ -222,6 +224,50 @@ def test_laps_split_by_time_and_use_fit_lap_power():
     assert [r["potencia_media_w"] for r in rows] == [240, 260]
     assert [r["potencia_lap_fit_w"] for r in rows] == [250, 260]
     assert rows[0]["km"] == 0.18 and rows[0]["ritmo_s_km"] == 333 and rows[0]["fc_media"] == 140
+
+
+def test_step_length_and_vertical_ratio_use_stryd():
+    # 3,0 m/s con cadencia Stryd de 90 zancadas/min (180 pasos/min): paso 1,00 m; oscilación Stryd 5,625 cm -> 5,6 %
+    p = stryd.parse_fit_bytes(make_fit(stryd_cad=90))
+    s = stryd.summary(p)
+    assert s["longitud_paso_m"] == 1.0 and s["ratio_vertical_pct"] == 5.6
+    assert s["osc_vertical_fuente"] == "stryd"
+    row = stryd.laps(p)["laps"][0]
+    assert row["longitud_paso_m"] == 1.0 and row["ratio_vertical_pct"] == 5.6
+
+
+def test_step_length_falls_back_to_watch_cadence():
+    # sin cadencia de Stryd se usa la del reloj (88 zancadas/min): 3,0 · 30 / 88 = 1,02 m
+    p = stryd.parse_fit_bytes(make_fit(stryd_cad=0))
+    assert p["cad"][0] is None and p["cad_g"][0] == 88
+    s = stryd.summary(p)
+    assert s["longitud_paso_m"] == 1.02 and s["ratio_vertical_pct"] == 5.5
+
+
+def test_vertical_ratio_uses_watch_oscillation_when_stryd_has_none():
+    p = stryd.parse_fit_bytes(make_fit(stryd_ground_vo=False, stryd_cad=90))
+    s = stryd.summary(p)
+    assert s["osc_vertical_fuente"] == "garmin" and s["ratio_vertical_pct"] == 8.1  # 8,12 cm / 1,00 m
+
+
+def test_matches_stryd_app_numbers():
+    # vuelta 6 de las series del 16-dic en la app de Stryd: 4:27/km, 189 pasos/min, OV 6,04 cm -> paso 1,18 m, ratio 5 %
+    n = 60
+    p = {k: [None] * n for k in stryd._SERIES}
+    p["t"] = [float(i) for i in range(n)]
+    p["spd"] = [1000 / 267.0] * n
+    p["cad"] = [94.5] * n
+    p["vo"] = [6.04] * n
+    p["power"] = [320.0] * n
+    s = stryd.stats(p)
+    assert s["longitud_paso_m"] == 1.19 and round(s["ratio_vertical_pct"]) == 5
+
+
+def test_old_cache_version_is_discarded(tmp_path):
+    import gzip, json
+    with gzip.open(tmp_path / "7.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump({"v": 1, "t": []}, fh)
+    assert stryd.cache_load(tmp_path, 7) is None   # la v1 no tiene cadencias: se vuelve a descargar
 
 
 def test_stopped_seconds_do_not_dilute_averages():

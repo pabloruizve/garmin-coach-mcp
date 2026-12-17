@@ -19,7 +19,7 @@ from datetime import timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 MAX_GAP_S = 10.0          # un hueco mayor entre records es una pausa: no se rellena ni pesa más de esto
 MIN_STRYD_SAMPLES = 30    # samples con potencia > 0 para considerar que la actividad lleva Stryd
 CURVE_DURATIONS = [5, 10, 30, 60, 180, 300, 600, 1200, 1800, 3600]
@@ -29,13 +29,13 @@ CP_DURATIONS = [180, 300, 600, 1200]
 _REC_DEV = {
     "Power": "power", "Form Power": "form", "Leg Spring Stiffness": "lss", "Air Power": "air",
     "Ground Time": "gct", "Vertical Oscillation": "vo", "Impact Loading Rate": "ilr",
-    "Stryd Temperature": "temp", "Stryd Humidity": "hum",
+    "Stryd Temperature": "temp", "Stryd Humidity": "hum", "Cadence": "cad",
 }
 _INTENSITY = {0: "active", 1: "rest", 2: "warmup", 3: "cooldown", 4: "recovery", 5: "interval", 6: "other"}
 MIN_MOVING_SPEED = 0.5    # m/s: por debajo, el corredor está parado (la app de Stryd también cuenta solo "tiempo en movimiento")
-_SERIES = ["hr", "spd", "power", "form", "lss", "air", "gct", "vo", "gct_g", "vo_g", "ilr", "temp", "hum"]
+_SERIES = ["hr", "spd", "power", "form", "lss", "air", "gct", "vo", "gct_g", "vo_g", "ilr", "temp", "hum", "cad", "cad_g"]
 # ≤ 0 no es una medida válida (el pod devuelve 0 mientras no detecta pisada)
-_POSITIVE_ONLY = {"hr", "lss", "gct", "vo", "gct_g", "vo_g", "ilr"}
+_POSITIVE_ONLY = {"hr", "lss", "gct", "vo", "gct_g", "vo_g", "ilr", "cad", "cad_g"}
 
 
 def _n(v: Any) -> float | None:
@@ -75,6 +75,7 @@ def parse_messages(messages: Iterable[tuple[str, dict[str, Any]]]) -> dict[str, 
             row["hr"] = _n(v.get("heart_rate"))
             row["spd"] = _n(v.get("enhanced_speed", v.get("speed")))
             row["gct_g"] = _n(v.get("stance_time"))    # ms (reloj)
+            row["cad_g"] = _n(v.get("cadence"))        # zancadas/min (reloj; la app muestra pasos/min = el doble)
             vo_mm = _n(v.get("vertical_oscillation"))  # mm (reloj) -> cm
             row["vo_g"] = vo_mm / 10.0 if vo_mm is not None else None
             for k in _SERIES:
@@ -232,6 +233,22 @@ def _index_range(p: dict, start: float, end: float) -> tuple[int, int]:
     return bisect_left(p["t"], start), bisect_left(p["t"], end)
 
 
+def _step_length(p: dict, w: list[float], lo: int, hi: int, sel: list[bool] | None) -> float | None:
+    """Longitud de paso (m) = velocidad media / frecuencia de paso, sobre las muestras con ambas. La cadencia es la de
+    Stryd y, en las muestras donde Stryd no la trae, la del reloj. 1 zancada/min = 2 pasos/min -> paso = v · 30 / cad."""
+    s_v = s_c = 0.0
+    for i in range(lo, hi):
+        if sel is not None and not sel[i]:
+            continue
+        v = p["spd"][i]
+        c = p["cad"][i] if p["cad"][i] is not None else p["cad_g"][i]
+        if v is None or c is None:
+            continue
+        s_v += v * w[i]
+        s_c += c * w[i]
+    return s_v * 30.0 / s_c if s_c > 0 and s_v > 0 else None
+
+
 def stats(p: dict[str, Any], lo: int = 0, hi: int | None = None, sel: list[bool] | None = None,
           w: list[float] | None = None) -> dict[str, Any]:
     """Medias ponderadas por tiempo de un tramo [lo, hi) de records, solo con el corredor en movimiento."""
@@ -253,6 +270,7 @@ def stats(p: dict[str, Any], lo: int = 0, hi: int | None = None, sel: list[bool]
     hum, _ = _wmean(p, w, "hum", lo, hi, sel)
     gct, gct_src = _wmean_pref(p, w, "gct", "gct_g", lo, hi, sel)
     vo, vo_src = _wmean_pref(p, w, "vo", "vo_g", lo, hi, sel)
+    step = _step_length(p, w, lo, hi, sel)
     return {
         "segundos_con_potencia": _r(dur, 0),
         "potencia_media_w": _r(pw),
@@ -266,6 +284,9 @@ def stats(p: dict[str, Any], lo: int = 0, hi: int | None = None, sel: list[bool]
         "ilr_bw_s": _r(ilr),
         "ground_time_ms": _r(gct, 0), "ground_time_fuente": gct_src,
         "osc_vertical_cm": _r(vo, 1), "osc_vertical_fuente": vo_src,
+        "longitud_paso_m": _r(step, 2),
+        # ratio vertical = oscilación vertical / longitud de paso (cm / m = %), con la oscilación de Stryd (reloj de respaldo)
+        "ratio_vertical_pct": _r(vo / step, 1) if vo is not None and step else None,
         "temp_stryd_c": _r(temp), "humedad_stryd_pct": _r(hum, 0),
     }
 
