@@ -339,7 +339,7 @@ def _eff(p: dict, w: list[float], lo: int, hi: int) -> float | None:
     return pw / hr if pw and hr else None
 
 
-def laps(p: dict[str, Any]) -> dict[str, Any]:
+def laps(p: dict[str, Any], cp_w: float | None = None) -> dict[str, Any]:
     if not p["has_stryd"]:
         return {"has_stryd": False, "aviso": NO_STRYD, "laps": []}
     w = _weights(p["t"])
@@ -365,8 +365,15 @@ def laps(p: dict[str, Any]) -> dict[str, Any]:
         if lp is not None and calc and abs(lp - calc) > 0.5 * calc:
             row["potencia_lap_fit_w"] = None
             row["potencia_lap_fit_descartada_w"] = lp
+        if cp_w:
+            # sobre la potencia recalculada (en movimiento), igual que en summary; no sobre la que guarda Stryd
+            row["pct_cp_media"] = _r(100.0 * calc / cp_w) if calc is not None else None
         rows.append(row)
-    return {"has_stryd": True, "laps": rows}
+    out: dict[str, Any] = {"has_stryd": True}
+    if cp_w:
+        out["cp_w"] = cp_w
+    out["laps"] = rows
+    return out
 
 
 def trend_row(p: dict[str, Any], pace_min: float | None, pace_max: float | None, min_s: float) -> dict[str, Any] | None:

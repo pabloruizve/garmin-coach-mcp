@@ -226,6 +226,17 @@ def test_laps_split_by_time_and_use_fit_lap_power():
     assert rows[0]["km"] == 0.18 and rows[0]["ritmo_s_km"] == 333 and rows[0]["fc_media"] == 140
 
 
+def test_laps_pct_cp():
+    p = stryd.parse_fit_bytes(make_fit(power_fn=lambda i: 240 if i < 60 else 260))
+    out = stryd.laps(p, cp_w=300)
+    # vuelta 1: Stryd guarda 250 W, pero el % sale de los 240 W recalculados
+    assert out["cp_w"] == 300 and [r["pct_cp_media"] for r in out["laps"]] == [80.0, 86.7]
+    p["power"][:60] = [None] * 60                          # vuelta sin potencia: null, no 0
+    assert [r["pct_cp_media"] for r in stryd.laps(p, cp_w=300)["laps"]] == [None, 86.7]
+    out = stryd.laps(p)
+    assert "cp_w" not in out and all("pct_cp_media" not in r for r in out["laps"])
+
+
 def test_step_length_and_vertical_ratio_use_stryd():
     # 3,0 m/s con cadencia Stryd de 90 zancadas/min (180 pasos/min): paso 1,00 m; oscilación Stryd 5,625 cm -> 5,6 %
     p = stryd.parse_fit_bytes(make_fit(stryd_cad=90))
@@ -451,7 +462,18 @@ def test_tool_laps(srv, env):
     # vuelta 1 (0-200 s) contiene el bloque de 60 s a 400 W; vuelta 2 es todo a 220 W
     assert out["laps"][0]["potencia_media_w"] == pytest.approx((60 * 400 + 140 * 220) / 200, abs=0.1)
     assert out["laps"][1]["potencia_media_w"] == 220
+    assert "cp_w" not in out and "pct_cp_media" not in out["laps"][1]
     assert _fn(srv.get_stryd_laps)("102")["has_stryd"] is False
+
+
+def test_tool_laps_cp_from_env_and_param_override(srv, env, monkeypatch):
+    monkeypatch.setenv("STRYD_CP_W", "275")
+    out = _fn(srv.get_stryd_laps)("104")
+    assert out["cp_w"] == 275 and out["laps"][1]["pct_cp_media"] == 80.0
+    out = _fn(srv.get_stryd_laps)("104", cp_w=220)
+    assert out["cp_w"] == 220 and out["laps"][1]["pct_cp_media"] == 100.0
+    with pytest.raises(ValueError):
+        _fn(srv.get_stryd_laps)("104", cp_w=0)
 
 
 def test_tool_trends_skips_non_running_and_lists_missing_stryd(srv, env):

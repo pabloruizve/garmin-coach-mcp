@@ -11252,13 +11252,14 @@ def get_stryd_summary(activity_id: str, cp_w: float | None = None) -> dict:
 
 
 @mcp.tool
-def get_stryd_laps(activity_id: str) -> dict:
+def get_stryd_laps(activity_id: str, cp_w: float | None = None) -> dict:
     """Stryd por vuelta de UNA actividad (medias solo en movimiento): potencia de la vuelta (la que guarda Stryd y la recalculada desde los records),
     ritmo, FC, pot/FC, Form Power, LSS, Air Power, ILR, Ground Time, oscilación vertical, longitud de paso y ratio vertical
-    (Stryd, con el reloj como respaldo y la fuente indicada). Pensada para comparar planificado vs. ejecutado en series y tiradas. Si la actividad no
-    lleva Stryd devuelve has_stryd=false con aviso."""
+    (Stryd, con el reloj como respaldo y la fuente indicada). Pensada para comparar planificado vs. ejecutado en series y tiradas.
+    Con CP (cp_w o variable STRYD_CP_W) añade el % de CP de cada vuelta (pct_cp_media). Usa el CP actual: para una actividad
+    antigua, pasa en cp_w el que tenías entonces. Si la actividad no lleva Stryd devuelve has_stryd=false con aviso."""
     p = _stryd_parsed(int(activity_id))
-    out = _stryd.laps(p)
+    out = _stryd.laps(p, _stryd_cp(cp_w))
     out["activity_id"] = str(activity_id)
     return out
 
