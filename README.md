@@ -355,3 +355,22 @@ La CP explícita o la configurada en `STRYD_CP_W` se usa como referencia común 
 Se reutiliza el caché FIT decodificado existente de Stryd también para las herramientas de FC/deriva, incluso en carreras sin Stryd, y se evita duplicar descargas simultáneas. No se cachean contextos dinámicos ni métricas dependientes de CP/zona. Las secciones que fallan se indican en `source_errors`; no se confunde un fallo de lectura con ausencia de Stryd.
 
 Para una llamada ligera, usar `include_training_context=false` y/o `include_comparison=false`. No cambia las herramientas existentes ni escribe datos Garmin.
+
+### Análisis avanzado de carrera
+
+Cuatro herramientas adicionales, deterministas y de solo lectura:
+
+| Herramienta | Resultado |
+|---|---|
+| `get_interval_analysis` | Repeticiones y recuperaciones según pasos FIT, cumplimiento del ritmo, FC, potencia/%CP, tiempo sobre umbral y caída FC a 30/60/90 s; agrupación de repeticiones equivalentes. |
+| `get_weekly_running_analysis` | Semana lunes-domingo, volumen/carga, zonas FC observadas con cobertura, días duros, plan vs ejecución, comparación con semanas anteriores, sueño/VFC opcionales. |
+| `get_running_progress` | Dos periodos comparables (máx. 400 días), filtros de nombre/distancia/FC/desnivel, medias Garmin y Stryd, diferencias y cobertura. Muestreo FIT equilibrado y limitado. |
+| `get_training_context` | Próxima carrera A/B y fase por distancia/días, calendario, carga y recuperación Garmin, sesiones recientes. Prioridades explícitas por UUID o título. |
+
+Ejemplos de argumentos:
+- Series: `{"activity_id":"123","cp_w":296}`
+- Semana: `{"week_start":"2026-12-21","baseline_weeks":4,"include_baseline_zones":true}`
+- Evolución: `{"start_date":"2026-10-01","end_date":"2026-12-25","activity_name":"Rodaje","max_avg_hr":140,"max_fit_activities":24}`
+- Contexto: `{"target_date":"2026-12-25","event_priorities":{"Título exacto de la carrera":"A"}}`
+
+No se confunden vueltas automáticas con repeticiones si los pasos FIT están disponibles. Si no se detecta una estructura de series, hay que pasar índices explícitos de vueltas. No se interpola FC en pausas. Los cachés FIT antiguos se enriquecen al consultar intervalos por primera vez, sin invalidar los demás usos. Las referencias de CP no son históricas. Las métricas sin cobertura son nulas y la cobertura FIT se informa. La semana en curso compara los mismos días (el día actual puede estar incompleto). El plan no se declara cumplido solo porque haya carrera ese día. Las prioridades desconocidas que puedan alterar la siguiente carrera A/B impiden asignar fase. VDOT/ACWR externo no se inventan; solo se devuelve carga Garmin disponible. Las comparaciones no ajustan automáticamente clima ni recorrido.
