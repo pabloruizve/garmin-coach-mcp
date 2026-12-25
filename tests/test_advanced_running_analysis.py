@@ -101,3 +101,52 @@ def test_context_calendar_failure(srv,monkeypatch):
     out=fn(srv.get_training_context)("2026-12-25")
     assert out["phase_context"]["phase"] is None and "events" in out["source_errors"]
     assert out["daily_metrics"]["acute_load_ratio"]==1.1
+
+
+def fake_recovery_api(srv, monkeypatch, values):
+    calls = []
+    def call(api, method, aid, **kw):
+        assert method == "get_activity"
+        calls.append(aid)
+        value = values.get(aid)
+        if isinstance(value, Exception):
+            return None, str(value)
+        return {"summaryDTO": {"recoveryHeartRate": value}}, None
+    monkeypatch.setattr(srv, "_get_api", lambda: None)
+    monkeypatch.setattr(srv, "_call_with_retries", call)
+    monkeypatch.setattr(srv, "_RUNNING_RECOVERY_CACHE", {})
+    return calls
+
+
+def test_recovery_fill_cache_and_errors(srv, monkeypatch):
+    calls = fake_recovery_api(srv, monkeypatch, {"1": 34, "2": None, "3": RuntimeError("timeout")})
+    rows, errors = [row(i, "2026-12-22") for i in (1, 2, 3)], {}
+    srv._running_fill_recovery(rows, errors)
+    assert [r["recovery_hr_2min"] for r in rows] == [34, None, None]
+    assert errors == {"recovery_hr:3": "timeout"}
+    again = [row(i, "2026-12-22") for i in (1, 2)]
+    srv._running_fill_recovery(again, {})
+    assert again[0]["recovery_hr_2min"] == 34
+    assert calls == ["1", "2", "3", "2"]  # solo se cachean los valores presentes
+
+
+def test_recovery_fill_limit(srv, monkeypatch):
+    calls = fake_recovery_api(srv, monkeypatch, {str(i): 30 for i in range(1, 11)})
+    srv._running_fill_recovery([row(i, "2026-12-22") for i in range(1, 11)], {}, 3)
+    assert len(calls) == 3 and calls[0] == "1" and calls[-1] == "10"
+
+
+def test_recovery_reaches_week_progress_and_context(srv, monkeypatch):
+    fake_recovery_api(srv, monkeypatch, {"1": 30, "2": 40})
+    monkeypatch.setattr(srv, "_today_local", lambda: date(2026, 12, 25))
+    monkeypatch.setattr(srv, "_running_rows", lambda *a: [row(1, "2026-12-15"), row(2, "2026-12-22")])
+    monkeypatch.setattr(srv, "get_calendar_range", lambda *a: {"items": []})
+    monkeypatch.setattr(srv, "get_calendar_events", lambda *a: {"events": []})
+    monkeypatch.setattr(srv, "_collect_day_snapshot", lambda *a, **kw: {"metrics": {}})
+    monkeypatch.setattr(srv, "_stryd_parsed", lambda *a: synthetic())
+    week = fn(srv.get_weekly_running_analysis)("2026-12-25", baseline_weeks=1, include_wellness=False)
+    assert week["days"][1]["running"][0]["recovery_hr_2min"] == 40
+    progress = fn(srv.get_running_progress)("2026-12-10", "2026-12-25", "2026-12-20", include_stryd=False)
+    assert progress["changes"]["summary_means"]["recovery_hr_2min"]["absolute"] == 10
+    context = fn(srv.get_training_context)("2026-12-25")
+    assert [r["recovery_hr_2min"] for r in context["recent_running"]] == [30, 40]

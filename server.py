@@ -12608,6 +12608,33 @@ def _running_rows(start, end):
                   key=lambda r: (r["date"], r["id"] or ""))
 
 
+# El listado de actividades de Garmin no trae recoveryHeartRate: hay que pedir el resumen de cada una.
+_RUNNING_RECOVERY_MAX = 40
+_RUNNING_RECOVERY_CACHE: dict[str, float] = {}
+
+
+def _running_fill_recovery(rows, errors, limit=_RUNNING_RECOVERY_MAX):
+    """Completa recovery_hr_2min en las filas dadas (máx. `limit` llamadas ligeras, repartidas en el rango).
+    Solo cachea valores presentes: un null puede ser una actividad aún sin sincronizar del todo."""
+    missing = []
+    for r in rows:
+        if r.get("id") and r.get("recovery_hr_2min") is None:
+            if r["id"] in _RUNNING_RECOVERY_CACHE:
+                r["recovery_hr_2min"] = _RUNNING_RECOVERY_CACHE[r["id"]]
+            else:
+                missing.append(r)
+    for r in _running.balanced_sample(missing, limit):
+        def fetch():
+            with FETCH_LOCK:
+                activity, err = _call_with_retries(_get_api(), "get_activity", r["id"], retries=1)
+            if not isinstance(activity, dict):
+                raise RuntimeError(err or "No pude leer la actividad")
+            return _running.number((activity.get("summaryDTO") or {}).get("recoveryHeartRate"))
+        value = _running_optional(errors, "recovery_hr:" + r["id"], fetch)
+        if value is not None:
+            r["recovery_hr_2min"] = _RUNNING_RECOVERY_CACHE[r["id"]] = value
+
+
 def _running_validate_zones(z1, z2):
     if not 60 <= z1 < z2 <= 220:
         raise ValueError("Zonas no válidas: 60 <= z1_upper < z2_upper <= 220.")
@@ -12667,6 +12694,7 @@ def get_weekly_running_analysis(week_start: str | None = None, baseline_weeks: i
     def subset(first,last):
         return [r for r in rows if first.isoformat() <= r["date"] <= last.isoformat()]
     target = subset(monday,cutoff)
+    _running_fill_recovery(target,errors)
     previous = [(monday-timedelta(weeks=i),subset(monday-timedelta(weeks=i),monday-timedelta(weeks=i)+timedelta(days=days-1))) for i in range(1,baseline_weeks+1)]
     requested = target[:max_fit_activities]
     if include_baseline_zones:
@@ -12753,6 +12781,8 @@ def get_running_progress(start_date: str, end_date: str | None = None, split_dat
     before = [r for r in selected if r["date"]<cut.isoformat()]
     after = [r for r in selected if r["date"]>=cut.isoformat()]
     errors,details = {},{}
+    for period_rows in (before,after):
+        _running_fill_recovery(period_rows,errors,_RUNNING_RECOVERY_MAX//2)
     n_before = min(len(before),max_fit_activities//2)
     n_after = min(len(after),max_fit_activities-n_before)
     n_before = min(len(before),max_fit_activities-n_after)
@@ -12797,6 +12827,8 @@ def get_training_context(target_date: str | None = None, event_priorities: dict[
     cal = _running_optional(errors,"calendar",_running_tool_call,get_calendar_range,monday.isoformat(),(monday+timedelta(days=13)).isoformat())
     last = min(d,today)
     recent = _running_optional(errors,"recent_running",_running_rows,(last-timedelta(days=recent_days-1)).isoformat(),last.isoformat())
+    if recent:
+        _running_fill_recovery(recent,errors)
     snap = _running_optional(errors,"snapshot",_collect_day_snapshot,day,include_recent_activities=False) if d<=today else None
     keys = ("resting_hr","resting_heart_rate_7d_avg","vo2max","sleep_hours","sleep_score","hrv_last_night","hrv_weekly_avg","hrv_status",
             "hrv_baseline_low","hrv_baseline_high","acute_load","acute_load_ratio","acute_load_status","training_status",
