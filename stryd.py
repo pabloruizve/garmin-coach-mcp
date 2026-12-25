@@ -64,6 +64,7 @@ def parse_messages(messages: Iterable[tuple[str, dict[str, Any]]]) -> dict[str, 
     ts: list[float] = []
     laps: list[dict[str, Any]] = []
     session: dict[str, Any] = {}
+    workout_steps: list[dict[str, Any]] = []
     for mtype, v in messages:
         if mtype == "record":
             t = _ts(v.get("timestamp"))
@@ -92,7 +93,22 @@ def parse_messages(messages: Iterable[tuple[str, dict[str, Any]]]) -> dict[str, 
                 "dist": _n(v.get("total_distance")),
                 "intensity": _INTENSITY.get(v.get("intensity"), v.get("intensity")) if isinstance(v.get("intensity"), int) else v.get("intensity"),
                 "lap_power": _n(v.get("Lap Power")),
+                "step_index": v.get("wkt_step_index"),
+                "avg_hr": _n(v.get("avg_heart_rate")),
+                "max_hr": _n(v.get("max_heart_rate")),
             })
+        elif mtype == "workout_step":
+            # Keep only the decoded FIT fields needed for actual workout targets.
+            # Old v2 caches can be lazily enriched for interval analysis.
+            keys = ("message_index", "duration_type", "duration_distance", "duration_time",
+                    "duration_step", "repeat_steps", "target_type", "target_speed_zone",
+                    "custom_target_speed_low", "custom_target_speed_high",
+                    "custom_target_heart_rate_low", "custom_target_heart_rate_high",
+                    "custom_target_power_low", "custom_target_power_high", "target_value")
+            step = {k: v[k] for k in keys if isinstance(v.get(k), (str, int, float))}
+            intensity = v.get("intensity")
+            step["intensity"] = _INTENSITY.get(intensity, intensity) if isinstance(intensity, int) else intensity
+            workout_steps.append(step)
         elif mtype == "session":
             session = {
                 "cp_fit": _n(v.get("CP")), "weight": _n(v.get("Weight")), "height": _n(v.get("Height")),
@@ -102,7 +118,7 @@ def parse_messages(messages: Iterable[tuple[str, dict[str, Any]]]) -> dict[str, 
                 "dist": _n(v.get("total_distance")), "timer": _n(v.get("total_timer_time")),
             }
     t0 = ts[0] if ts else 0.0
-    out: dict[str, Any] = {"v": CACHE_VERSION, "t0": t0, "t": [round(t - t0, 2) for t in ts], "laps": laps, "session": session}
+    out: dict[str, Any] = {"v": CACHE_VERSION, "t0": t0, "t": [round(t - t0, 2) for t in ts], "laps": laps, "session": session, "workout_steps": workout_steps}
     for k in _SERIES:
         out[k] = [None if x is None else round(x, 3) for x in raw[k]]
     for lap in laps:
@@ -117,7 +133,7 @@ def parse_fit_bytes(data: bytes) -> dict[str, Any]:
 
     fit = fitparse.FitFile(io.BytesIO(data))
     return parse_messages(
-        (str(m.name), m.get_values()) for m in fit.get_messages() if m.name in ("record", "lap", "session")
+        (str(m.name), m.get_values()) for m in fit.get_messages() if m.name in ("record", "lap", "session", "workout_step")
     )
 
 

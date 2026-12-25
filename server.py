@@ -11196,11 +11196,11 @@ def _stryd_cp(cp_w: float | None) -> float | None:
     return v if v > 0 else None
 
 
-def _stryd_parsed(activity_id: int) -> dict[str, Any]:
+def _stryd_parsed(activity_id: int, require_workout: bool = False) -> dict[str, Any]:
     """FIT parseado de una actividad. Las actividades no cambian: caché en memoria y en disco (/data/stryd_cache)."""
     with _STRYD_PARSE_LOCK:
         cached = _STRYD_MEM.get(activity_id) or _stryd.cache_load(_STRYD_CACHE_DIR, activity_id)
-        if cached is None:
+        if cached is None or (require_workout and "workout_steps" not in cached):
             with FETCH_LOCK:
                 api = _get_api()
                 raw = api.download_activity(int(activity_id), dl_fmt=Garmin.ActivityDownloadFormat.ORIGINAL)
@@ -12599,6 +12599,216 @@ def get_running_analysis(
 
 
 # === COMPACT RUNNING ANALYSIS END ===
+
+# === ADVANCED RUNNING ANALYSIS START ===
+
+def _running_rows(start, end):
+    return sorted([_running.activity_row(a, _ca_is_hard(a)) for a in
+                   _ca_list_activities(start, end) if _ca_is_running(a)],
+                  key=lambda r: (r["date"], r["id"] or ""))
+
+
+def _running_validate_zones(z1, z2):
+    if not 60 <= z1 < z2 <= 220:
+        raise ValueError("Zonas no válidas: 60 <= z1_upper < z2_upper <= 220.")
+
+
+@mcp.tool
+def get_interval_analysis(activity_id: str, cp_w: float | None = None,
+                          work_lap_indices: list[int] | None = None, threshold_hr: int = 165) -> dict:
+    """Análisis calculado de series: identifica esfuerzos y recuperaciones con pasos/intensidad FIT;
+    agrupa vueltas automáticas, objetivos de ritmo, cumplimiento, potencia Stryd/%CP,
+    tiempo sobre umbral y CP, evolución por repeticiones equivalentes y caída de FC a 30/60/90s.
+    Si el FIT no identifica series, indicar índices de vuelta FIT (base 1) explícitamente.
+    FC entre esfuerzos no es FC de recuperación Garmin a 2 minutos al terminar la sesión.
+    CP configurada es ACTUAL, no histórica. Sin interpolar FC durante pausas."""
+    aid = _ported_parse_activity_id(activity_id)
+    if aid <= 0 or not 60 <= threshold_hr <= 220:
+        raise ValueError("ID o umbral no válidos.")
+    if cp_w is not None and (_running.number(cp_w) is None or cp_w <= 0):
+        raise ValueError("cp_w debe ser finito y > 0.")
+    cp = _running.number(_stryd_cp(cp_w))
+    p = _stryd_parsed(aid, require_workout=True)
+    sport = (p.get("session") or {}).get("sport")
+    if sport and sport != "running":
+        raise ValueError("El FIT no corresponde a carrera.")
+    out = _running.interval_analysis(p, cp, work_lap_indices, threshold_hr)
+    out.update(activity_id=str(aid), cp_reference="explicit" if cp_w is not None else "configured_current_not_historical" if cp else None)
+    return out
+
+
+@mcp.tool
+def get_weekly_running_analysis(week_start: str | None = None, baseline_weeks: int = 4,
+                               z1_upper: int = 140, z2_upper: int = 165,
+                               include_baseline_zones: bool = False, max_fit_activities: int = 30,
+                               include_wellness: bool = True) -> dict:
+    """Análisis semanal lunes-domingo, con volumen, carga, días duros, distribución real Z1/Z2/Z3,
+    calendario planificado vs ejecutado (coincidencia exacta no solo fecha), comparación con 1–8 semanas
+    anteriores y sueño/VFC opcionales. Semana actual parcial comparada con los mismos días.
+    FIT limitado y cobertura explícita; por defecto solo zonas de semana objetivo.
+    Garmin etiqueta intensidad realizada independientemente de lo planificado."""
+    _running_validate_zones(z1_upper,z2_upper)
+    if not 1 <= baseline_weeks <= 8 or not 1 <= max_fit_activities <= 60:
+        raise ValueError("baseline_weeks 1–8 y max_fit_activities 1–60.")
+    day = date.fromisoformat(_parse_date(week_start))
+    monday = day - timedelta(days=day.weekday())
+    today = _today_local()
+    if monday > today:
+        raise ValueError("No se puede analizar una semana futura.")
+    sunday = monday + timedelta(days=6)
+    cutoff = min(sunday,today)
+    days = (cutoff-monday).days+1
+    start = monday-timedelta(weeks=baseline_weeks)
+    rows = _running_rows(start.isoformat(),cutoff.isoformat())
+    errors = {}
+    cal = _running_optional(errors,"calendar",_running_tool_call,get_calendar_range,monday.isoformat(),sunday.isoformat())
+    plans = [p for p in (cal or {}).get("items",[]) if p.get("type") == "workout" and
+             (p.get("sport") is None or str(p["sport"]).casefold() in ("running","run","carrera","1"))]
+    def subset(first,last):
+        return [r for r in rows if first.isoformat() <= r["date"] <= last.isoformat()]
+    target = subset(monday,cutoff)
+    previous = [(monday-timedelta(weeks=i),subset(monday-timedelta(weeks=i),monday-timedelta(weeks=i)+timedelta(days=days-1))) for i in range(1,baseline_weeks+1)]
+    requested = target[:max_fit_activities]
+    if include_baseline_zones:
+        pool = sorted([r for _,rs in previous for r in rs],key=lambda r:(r["date"],r["id"] or ""))
+        requested += _running.balanced_sample(pool,max_fit_activities-len(requested))
+    details = {}
+    for r in requested:
+        if not r["id"]:
+            continue
+        p = _running_optional(errors,"fit:"+r["id"],_stryd_parsed,int(r["id"]))
+        if p is not None:
+            z = _running_optional(errors,"zones:"+r["id"],_running.zones,p,z1_upper,z2_upper)
+            if z is not None:
+                details[r["id"]] = z
+    summary = _running.aggregate(target)
+    zones = _running.zone_aggregate(target,details,z1_upper,z2_upper)
+    baseline = [{"week_start":d.isoformat(),**_running.aggregate(rs),
+                 "zones":_running.zone_aggregate(rs,details,z1_upper,z2_upper) if include_baseline_zones else None} for d,rs in previous]
+    averages = {k:_running.mean(b[k] for b in baseline if b["coverage"].get(k,b["count"]) == b["count"])
+                for k in ("distance_m","timer_s","load","count","garmin_hard_count")}
+    matches, unplanned = _running.match_plan(plans,target,today.isoformat()) if cal is not None else (None,None)
+    day_rows = []
+    for i in range(7):
+        d = (monday+timedelta(days=i)).isoformat()
+        rs = [r for r in target if r["date"] == d]
+        day_rows.append({"date":d,"future":d>today.isoformat(),"running":rs,
+            "planned":[x for x in matches if x["plan"]["date"] == d] if matches is not None else None,
+            "planned_easy_but_garmin_hard":any(r["garmin_hard"] for r in rs) and _ca_planned_easy([x["title"] for x in plans if x["date"]==d and x.get("title")]) if cal is not None else None})
+    hard_days = sorted({r["date"] for r in target if r["garmin_hard"]})
+    gaps = [(date.fromisoformat(b)-date.fromisoformat(a)).days for a,b in zip(hard_days,hard_days[1:])]
+    out = {"week_start":monday.isoformat(),"week_end":sunday.isoformat(),"data_through":cutoff.isoformat(),
+           "partial_week":days<7 or cutoff==today,"days_compared":days,"includes_partial_today":cutoff==today,
+           "summary":summary,"zones":zones,"zone_target_pct":{"Z1":[80,85],"Z2":[12,18],"Z3":[2,10]},
+           "days":day_rows,"unmatched_running_ids":unplanned,"minimum_days_between_hard_days":min(gaps) if gaps else None,
+           "consecutive_hard_days":sum(g==1 for g in gaps),"baseline":baseline,"baseline_mean":averages,
+           "delta_vs_baseline":{k:_running.delta(averages[k],summary[k]) if summary["coverage"].get(k,summary["count"])==summary["count"] else _running.delta(None,None) for k in averages},
+           "fit_requested_ids":[r["id"] for r in requested],"source_errors":errors,
+           "note":"Día sin carrera no equivale a descanso total. Emparejamiento por ID/nombre exacto no demuestra cumplimiento de ritmo. Semana con hoy incluye día incompleto."}
+    if include_wellness:
+        hrv = _running_optional(errors,"hrv",_running_tool_call,get_hrv_trend,monday.isoformat(),cutoff.isoformat())
+        sleep = _running_optional(errors,"sleep",_running_tool_call,get_sleep_summary_range,monday.isoformat(),cutoff.isoformat())
+        out["wellness"] = {"hrv":hrv,"sleep_nights": [{k:n.get(k) for k in ("date","sleep_hours","sleep_score","resting_heart_rate_bpm")} for n in sleep.get("nights",[])] if sleep else None,
+                           "sleep_hours_mean":_running.mean(n.get("sleep_hours") for n in sleep.get("nights",[])) if sleep else None}
+        def status():
+            with FETCH_LOCK:
+                return _coach_training_status_day(_get_api(),cutoff.isoformat())
+        out["garmin_training_load"] = _running_optional(errors,"training_load",status)
+    return out
+
+
+@mcp.tool
+def get_running_progress(start_date: str, end_date: str | None = None, split_date: str | None = None,
+                         activity_name: str | None = None, min_distance_km: float | None = None,
+                         max_distance_km: float | None = None, min_avg_hr: int | None = None,
+                         max_avg_hr: int | None = None, max_gain_m_km: float | None = None,
+                         pace_min_s_km: float | None = None, pace_max_s_km: float | None = None,
+                         include_stryd: bool = True, max_fit_activities: int = 24,
+                         min_power_seconds: int = 120) -> dict:
+    """Evolución numérica entre dos periodos (máximo 400 días; split_date primer día del segundo periodo).
+    Filtra por fragmento de nombre, distancia, FC media, desnivel positivo/km. Compara ritmo, FC, velocidad/FC,
+    recuperación disponible y Stryd/biomecánica; banda de ritmo opcional sobre records FIT (s/km),
+    selección equilibrada de FIT en ambos periodos y cobertura por métrica. Medias por actividad no ponderadas.
+    No confundir correlación con adaptación: usar filtros de sesiones comparables."""
+    start,end,days = _ported_date_range(start_date,end_date or _today_local().isoformat(),400)
+    if days < 2 or not 2 <= max_fit_activities <= 60 or min_power_seconds < 1:
+        raise ValueError("Se necesitan dos días, max_fit_activities 2–60 y min_power_seconds positivo.")
+    cut = date.fromisoformat(split_date) if split_date else start+timedelta(days=days//2)
+    if not start < cut <= end:
+        raise ValueError("split_date debe estar dentro del periodo y después de start_date.")
+    for low,high in ((min_distance_km,max_distance_km),(min_avg_hr,max_avg_hr),(pace_min_s_km,pace_max_s_km)):
+        if any(v is not None and (_running.number(v) is None or v<=0) for v in (low,high)) or (low is not None and high is not None and low>high):
+            raise ValueError("Límites de filtro no válidos.")
+    if max_gain_m_km is not None and (_running.number(max_gain_m_km) is None or max_gain_m_km<0):
+        raise ValueError("max_gain_m_km no válido.")
+    rows = _running_rows(start.isoformat(),end.isoformat())
+    def match(r):
+        if activity_name and _running.normalized_name(activity_name) not in _running.normalized_name(r["name"]):
+            return False
+        for val,lo,hi in ((r["distance_m"],min_distance_km*1000 if min_distance_km is not None else None,max_distance_km*1000 if max_distance_km is not None else None),(r["avg_hr"],min_avg_hr,max_avg_hr),(r["gain_m_km"],None,max_gain_m_km)):
+            if (lo is not None and (val is None or val<lo)) or (hi is not None and (val is None or val>hi)):
+                return False
+        return True
+    selected = [r for r in rows if match(r)]
+    before = [r for r in selected if r["date"]<cut.isoformat()]
+    after = [r for r in selected if r["date"]>=cut.isoformat()]
+    errors,details = {},{}
+    n_before = min(len(before),max_fit_activities//2)
+    n_after = min(len(after),max_fit_activities-n_before)
+    n_before = min(len(before),max_fit_activities-n_after)
+    sample = _running.balanced_sample(before,n_before)+_running.balanced_sample(after,n_after) if include_stryd else []
+    for r in sample:
+        if not r["id"]:
+            continue
+        p = _running_optional(errors,"fit:"+r["id"],_stryd_parsed,int(r["id"]))
+        if p is not None:
+            detail = _running_optional(errors,"stryd:"+r["id"],_stryd.trend_row,p,pace_min_s_km,pace_max_s_km,min_power_seconds)
+            if detail is not None:
+                details[r["id"]] = detail
+    a,b = [_running.progress_period(rs,details) for rs in (before,after)]
+    for period,first,last in ((a,start,cut-timedelta(days=1)),(b,cut,end)):
+        period.update(start_date=first.isoformat(),end_date=last.isoformat(),days=(last-first).days+1)
+        period["distance_m_per_week"] = _running.ratio(period["volume"]["distance_m"]*7,period["days"]) if period["volume"]["distance_m"] is not None and period["volume"]["coverage"]["distance_m"]==period["volume"]["count"] else None
+    return {"before":a,"after":b,"total_running_activities":len(rows),"matching_activities":len(selected),
+            "fit_sample_ids":[r["id"] for r in sample],"filters":{"activity_name":activity_name,"distance_km":[min_distance_km,max_distance_km],
+            "avg_hr":[min_avg_hr,max_avg_hr],"max_gain_m_km":max_gain_m_km,"stryd_record_pace_s_km":[pace_min_s_km,pace_max_s_km],"min_power_seconds":min_power_seconds},
+            "changes":{section:{k:_running.delta(a[section][k],b[section][k]) for k in a[section]} for section in ("summary_means","stryd_means")},
+            "distance_m_per_week_change":_running.delta(a["distance_m_per_week"],b["distance_m_per_week"]),
+            "source_errors":errors,"note":"Medias por actividad, no ponderadas. Banda de ritmo solo para Stryd; resúmenes Garmin de actividad completa. No se igualan terreno, clima ni tipo de sesión automáticamente."}
+
+
+@mcp.tool
+def get_training_context(target_date: str | None = None, event_priorities: dict[str, str] | None = None,
+                         lookahead_days: int = 140, recent_days: int = 7) -> dict:
+    """Contexto compacto para interpretar o planificar running: fase según próxima carrera A/B,
+    calendario, sesiones recientes, carga Garmin, sueño, VFC y predisposición disponibles.
+    event_priorities: mapa de UUID o título exacto a A/B/C; primary_event NO equivale a prioridad A.
+    Si hay carreras anteriores sin clasificar, fase desconocida. Sin inventar VDOT ni ACWR externo.
+    Límites de fase por distancia: <=15km, >15–30km, >30km. Horizonte 84–365 días."""
+    day = _parse_date(target_date)
+    d = date.fromisoformat(day)
+    today = _today_local()
+    if not 84 <= lookahead_days <= 365 or not 1 <= recent_days <= 28:
+        raise ValueError("lookahead_days 84–365 y recent_days 1–28.")
+    errors = {}
+    events = _running_optional(errors,"events",_running_tool_call,get_calendar_events,day,(d+timedelta(days=lookahead_days)).isoformat())
+    phase = _running.phase_for_events(events.get("events",[]),event_priorities or {},day) if events is not None else {"phase":None,"reason":"calendar_unavailable"}
+    monday = d-timedelta(days=d.weekday())
+    cal = _running_optional(errors,"calendar",_running_tool_call,get_calendar_range,monday.isoformat(),(monday+timedelta(days=13)).isoformat())
+    last = min(d,today)
+    recent = _running_optional(errors,"recent_running",_running_rows,(last-timedelta(days=recent_days-1)).isoformat(),last.isoformat())
+    snap = _running_optional(errors,"snapshot",_collect_day_snapshot,day,include_recent_activities=False) if d<=today else None
+    keys = ("resting_hr","resting_heart_rate_7d_avg","vo2max","sleep_hours","sleep_score","hrv_last_night","hrv_weekly_avg","hrv_status",
+            "hrv_baseline_low","hrv_baseline_high","acute_load","acute_load_ratio","acute_load_status","training_status",
+            "predisposicion_para_entrenar","training_readiness_recovery_hours_remaining","datos_hasta_local")
+    return {"date":day,"phase_context":phase,"event_horizon_end":(d+timedelta(days=lookahead_days)).isoformat(),
+            "calendar":cal,"recent_running":recent,"recent_summary":_running.aggregate(recent) if recent is not None else None,
+            "recent_through":last.isoformat(),"daily_metrics":{k:(snap.get("metrics") or {}).get(k) for k in keys} if isinstance(snap,dict) else None,
+            "source_errors":errors,"note":"ACWR y VO2max si disponibles son Garmin; VDOT y ACWR externo no se calculan aquí. Prioridades explícitas; fase Base limitada al horizonte consultado."}
+
+# === ADVANCED RUNNING ANALYSIS END ===
+
+
 
 if __name__ == "__main__":
     _run_server()
