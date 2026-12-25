@@ -9,7 +9,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
-COPY server.py stryd.py ./
+COPY server.py stryd.py running_analysis.py ./
 
 RUN mkdir -p /data
 
