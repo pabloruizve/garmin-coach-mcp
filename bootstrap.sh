@@ -14,7 +14,7 @@ need_file() {
 
 echo "== Garmin Coach MCP · bootstrap =="
 
-for f in requirements.txt server.py Dockerfile railway.toml login_once.py; do
+for f in requirements.txt server.py stryd.py running_analysis.py Dockerfile railway.toml login_once.py; do
   need_file "$f"
 done
 

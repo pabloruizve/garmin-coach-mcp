@@ -10761,21 +10761,9 @@ def _ca_records(activity_id: int) -> list[tuple[float, int, float | None]]:
     cached = _CA_RECORDS_CACHE.get(activity_id)
     if cached is not None:
         return cached
-    import fitparse  # type: ignore
-    with FETCH_LOCK:
-        api = _get_api()
-        raw = api.download_activity(int(activity_id), dl_fmt=Garmin.ActivityDownloadFormat.ORIGINAL)
-    if not raw:
-        raise RuntimeError(f"Garmin no devolvió FIT para la actividad {activity_id}.")
-    fit = fitparse.FitFile(_io.BytesIO(_coach_fit_bytes(bytes(raw))))
-    recs: list[tuple[float, int, float | None]] = []
-    for msg in fit.get_messages("record"):
-        vals = {f.name: f.value for f in msg}
-        ts, hr = vals.get("timestamp"), vals.get("heart_rate")
-        if ts is None or not isinstance(hr, (int, float)) or hr <= 0:
-            continue
-        sp = vals.get("enhanced_speed", vals.get("speed"))
-        recs.append((ts.timestamp() if hasattr(ts, "timestamp") else float(ts), int(hr), float(sp) if isinstance(sp, (int, float)) else None))
+    # Reuse the Stryd decoded FIT cache even when the activity has no Stryd.
+    # This avoids downloading and parsing the same FIT a second time.
+    recs = _running.fit_records(_stryd_parsed(activity_id))
     if len(_CA_RECORDS_CACHE) >= 64:
         _CA_RECORDS_CACHE.pop(next(iter(_CA_RECORDS_CACHE)))
     _CA_RECORDS_CACHE[activity_id] = recs
@@ -11192,6 +11180,7 @@ import stryd as _stryd  # noqa: E402
 _STRYD_CACHE_DIR = RAILWAY_VOLUME_ROOT / "stryd_cache"
 _STRYD_MEM: dict[int, dict[str, Any]] = {}
 _STRYD_MEM_MAX = 16
+_STRYD_PARSE_LOCK = threading.Lock()
 
 
 def _stryd_cp(cp_w: float | None) -> float | None:
@@ -11209,19 +11198,20 @@ def _stryd_cp(cp_w: float | None) -> float | None:
 
 def _stryd_parsed(activity_id: int) -> dict[str, Any]:
     """FIT parseado de una actividad. Las actividades no cambian: caché en memoria y en disco (/data/stryd_cache)."""
-    cached = _STRYD_MEM.get(activity_id) or _stryd.cache_load(_STRYD_CACHE_DIR, activity_id)
-    if cached is None:
-        with FETCH_LOCK:
-            api = _get_api()
-            raw = api.download_activity(int(activity_id), dl_fmt=Garmin.ActivityDownloadFormat.ORIGINAL)
-        if not raw:
-            raise RuntimeError(f"Garmin no devolvió FIT para la actividad {activity_id}.")
-        cached = _stryd.parse_fit_bytes(_coach_fit_bytes(bytes(raw)))
-        _stryd.cache_store(_STRYD_CACHE_DIR, activity_id, cached)
-    if activity_id not in _STRYD_MEM and len(_STRYD_MEM) >= _STRYD_MEM_MAX:
-        _STRYD_MEM.pop(next(iter(_STRYD_MEM)))
-    _STRYD_MEM[activity_id] = cached
-    return cached
+    with _STRYD_PARSE_LOCK:
+        cached = _STRYD_MEM.get(activity_id) or _stryd.cache_load(_STRYD_CACHE_DIR, activity_id)
+        if cached is None:
+            with FETCH_LOCK:
+                api = _get_api()
+                raw = api.download_activity(int(activity_id), dl_fmt=Garmin.ActivityDownloadFormat.ORIGINAL)
+            if not raw:
+                raise RuntimeError(f"Garmin no devolvió FIT para la actividad {activity_id}.")
+            cached = _stryd.parse_fit_bytes(_coach_fit_bytes(bytes(raw)))
+            _stryd.cache_store(_STRYD_CACHE_DIR, activity_id, cached)
+        if activity_id not in _STRYD_MEM and len(_STRYD_MEM) >= _STRYD_MEM_MAX:
+            _STRYD_MEM.pop(next(iter(_STRYD_MEM)))
+        _STRYD_MEM[activity_id] = cached
+        return cached
 
 
 def _stryd_runs(start_date: str, end_date: str | None) -> tuple[list[dict[str, Any]], int]:
@@ -12425,6 +12415,190 @@ def get_activity_self_assessment(activity_id: str) -> dict:
 # === ACTIVITY SELF-ASSESSMENT READ END ===
 
 
+
+# === COMPACT RUNNING ANALYSIS START ===
+import running_analysis as _running
+
+
+def _running_tool_call(tool, *args, **kwargs):
+    return getattr(tool, "fn", tool)(*args, **kwargs)
+
+
+def _running_optional(errors: dict, key: str, func, *args, **kwargs):
+    try:
+        return func(*args, **kwargs)
+    except Exception as exc:
+        # Keep a partial result instead of losing the entire report on a timeout.
+        errors[key] = str(exc)[:300]
+        return None
+
+
+def _running_core(activity_id: str, cp_w: float | None, z1_upper: int, z2_upper: int,
+                  include_weather: bool = True) -> dict:
+    aid = _ported_parse_activity_id(activity_id)
+    if aid <= 0:
+        raise ValueError("activity_id debe ser positivo.")
+    if not 60 <= z1_upper < z2_upper <= 220:
+        raise ValueError("Zonas no válidas: 60 <= z1_upper < z2_upper <= 220.")
+    if cp_w is not None and (_running.number(cp_w) is None or cp_w <= 0):
+        raise ValueError("cp_w debe ser finito y > 0.")
+    cp = _stryd_cp(cp_w)
+    if _running.number(cp) is None:
+        cp = None
+    errors = {}
+    with FETCH_LOCK:
+        api = _get_api()
+        activity, err = _call_with_retries(api, "get_activity", str(aid), retries=1)
+        if not isinstance(activity, dict) or not activity:
+            raise RuntimeError(err or f"No se encontró actividad {aid}.")
+        sp, err = _call_with_retries(api, "get_activity_splits", str(aid), retries=1)
+        if err or not isinstance(sp, dict):
+            errors["laps"] = err or "Sin vueltas Garmin."
+        weather = None
+        if include_weather:
+            weather, err = _call_with_retries(api, "get_activity_weather", str(aid), retries=1)
+            if err:
+                errors["weather"] = err
+    raw = activity.get("summaryDTO") or {}
+    metadata = activity.get("metadataDTO") or {}
+    laps = [l for l in (sp or {}).get("lapDTOs", []) or [] if isinstance(l, dict)] if isinstance(sp, dict) else []
+    result = {"activity_id": str(aid), "name": activity.get("activityName"),
+              "activity_type": _activity_type_key_from_payload(activity),
+              "date": str(raw.get("startTimeLocal") or activity.get("startTimeLocal") or "")[:10] or None,
+              "associated_workout_id": metadata.get("associatedWorkoutId"),
+              "cp_reference": "explicit" if cp_w is not None else "configured_current_not_historical" if cp else None,
+              "source_errors": errors}
+    kind = result["activity_type"]
+    if kind and not _ca_is_running({"activityType": {"typeKey": kind}}):
+        raise ValueError("La actividad no es de carrera.")
+    rpe = _running.number(raw.get("directWorkoutRpe"))
+    feel = raw.get("directWorkoutFeel")
+    result["self_assessment"] = {"rpe": round(rpe / 10, 1) if rpe and rpe > 0 else None,
+                                 "feel": feel, "feel_label": _FEEL_LABELS.get(feel),
+                                 "description": activity.get("description") or None}
+    result["recovery"] = _running.recovery(raw, laps)
+    if isinstance(weather, dict):
+        result["weather_garmin"] = {k: weather[k] for k in ("temp", "apparentTemp", "relativeHumidity",
+            "windSpeed", "windDirectionCompassPoint", "weatherTypeDTO") if k in weather}
+        result["weather_units_note"] = "Valores originales de la API Garmin; sin convertir unidades."
+    parsed = _running_optional(errors, "fit", _stryd_parsed, aid)
+    stryd_summary, stryd_laps = {}, []
+    if parsed is not None:
+        stryd_summary = _running_optional(errors, "stryd_summary", _stryd.summary, parsed, cp) or {}
+        stryd_laps = (_running_optional(errors, "stryd_laps", _stryd.laps, parsed, cp) or {}).get("laps", [])
+        result["zones"] = _running_optional(errors, "zones", _running.zones, parsed, z1_upper, z2_upper)
+        result["cardiac_drift"] = _running_optional(errors, "cardiac_drift", _ca_drift, _running.fit_records(parsed), 10.0)
+        if result["cardiac_drift"] is not None:
+            result["cardiac_drift"]["skip_warmup_pct"] = 10
+            result["cardiac_drift"]["caution"] = "Interpretar solo en sesiones continuas comparables; no en series ni cuestas."
+    result["garmin"] = _running.enrich_summary(_pick_activity_summary(raw), stryd_summary)
+    result["stryd"] = stryd_summary
+    result["laps"] = _running.compact_laps(laps, stryd_laps)
+    if not laps and stryd_laps:
+        result["unmatched_stryd_laps"] = stryd_laps
+    return result
+
+
+@mcp.tool
+def get_running_comparison(
+    activity_ids: list[str], compare_laps: bool = True,
+    cp_w: float | None = None, z1_upper: int = 140, z2_upper: int = 165,
+) -> dict:
+    """Compara dos carreras EN EL ORDEN indicado (antes, después). Diferencias absolutas,
+    relativas y puntos porcentuales, potencia Stryd, biomecánica, recuperación y vueltas
+    comparables. Usa CP indicada o CP configurada ACTUAL como referencia común, no como
+    CP histórica. Sin inferencias causales. Devuelve resúmenes compactos sin records."""
+    if len(activity_ids) != 2 or len(set(map(_ported_parse_activity_id, activity_ids))) != 2:
+        raise ValueError("Se requieren exactamente dos IDs de actividad distintos.")
+    a, b = [_running_core(i, cp_w, z1_upper, z2_upper) for i in activity_ids]
+    comp = _running.compare(a, b, compare_laps)
+    comp["activities"] = [{k: v for k, v in x.items() if k not in ("laps", "unmatched_stryd_laps")} for x in (a, b)]
+    return comp
+
+
+@mcp.tool
+def get_running_analysis(
+    activity_id: str | None = None, target_date: str | None = None,
+    cp_w: float | None = None, z1_upper: int = 140, z2_upper: int = 165,
+    include_training_context: bool = True, include_comparison: bool = True,
+    comparison_activity_id: str | None = None,
+) -> dict:
+    """Análisis numérico integral de una carrera (o carrera de una fecha, hoy por defecto).
+    Incluye resumen, vueltas, Stryd/CP, zonas FC del FIT, deriva, recuperación,
+    autoevaluación, plan asociado y, opcionalmente, contexto y comparación histórica.
+    Si hay varias carreras ese día devuelve candidatos y pide ID, sin elegir al azar.
+    Comparación automática: última del mismo nombre y distancia ±20 % en 60 días.
+    CP configurada es referencia ACTUAL, no histórica. Sin volcar records ni usar IA.
+    Secciones fallidas se indican en source_errors; no se inventan ceros.
+    """
+    day = _parse_date(target_date)
+    if activity_id is None:
+        candidates = [a for a in _ca_list_activities(day, day) if _ca_is_running(a)]
+        if len(candidates) != 1:
+            return {"date": day, "status": "select_activity" if candidates else "no_running_activity",
+                    "candidates": [{"activity_id": str(a.get("activityId")), "name": a.get("activityName"),
+                                    "distance_m": a.get("distance"), "start_time_local": a.get("startTimeLocal")} for a in candidates]}
+        activity_id = str(candidates[0]["activityId"])
+    out = _running_core(activity_id, cp_w, z1_upper, z2_upper)
+    day = out["date"]
+    errors = out["source_errors"]
+    if target_date is not None and day != _parse_date(target_date):
+        raise ValueError("activity_id no corresponde a target_date.")
+    workout_id = out["associated_workout_id"]
+    if workout_id:
+        plan = _running_optional(errors, "workout", _running_tool_call, get_workout_compact, str(workout_id))
+        if plan is not None:
+            plan["source"] = "biblioteca Garmin actual; puede haber sido editada tras la carrera"
+            km = _running.number(plan.get("estimated_distance_km"))
+            actual = _running.number(out["garmin"].get("distance"))
+            plan["distance_difference_km"] = _running.delta(km, actual / 1000 if actual is not None else None)
+        out["planned"] = plan
+    else:
+        out["planned"] = None
+    if day is None:
+        errors["date"] = "Fecha local desconocida; no se puede recuperar contexto automático."
+    else:
+        d = date.fromisoformat(day)
+        if include_training_context:
+            snap = _running_optional(errors, "daily_context", _collect_day_snapshot, day, include_recent_activities=False)
+            keys = ("resting_hr", "resting_heart_rate_7d_avg", "vo2max", "sleep_hours", "sleep_score",
+                    "sleep_duration_seconds", "hrv_last_night", "hrv_weekly_avg", "hrv_status",
+                    "hrv_baseline_low", "hrv_baseline_high", "body_battery_current", "body_battery_max",
+                    "acute_load", "acute_load_ratio", "acute_load_status", "training_status",
+                    "predisposicion_para_entrenar", "training_readiness_recovery_hours_remaining",
+                    "datos_hasta_local")
+            out["daily_context"] = {k: (snap.get("metrics") or {}).get(k) for k in keys} if isinstance(snap, dict) else None
+            monday = d - timedelta(days=d.weekday())
+            out["week_calendar"] = _running_optional(errors, "week_calendar", _running_tool_call, get_calendar_range,
+                    monday.isoformat(), (monday + timedelta(days=6)).isoformat(), include_activities=True)
+            out["upcoming_events"] = _running_optional(errors, "upcoming_events", _running_tool_call, get_calendar_events,
+                    day, (d + timedelta(days=140)).isoformat())
+            out["context_note"] = "ACWR Garmin; prioridades A/B no se infieren de primary_event."
+        if include_comparison and comparison_activity_id is None:
+            km = _running.number(out["garmin"].get("distance"))
+            name = str(out["name"] or "").strip().casefold()
+            if km and name:
+                history = _running_optional(errors, "comparison_search", _ca_list_activities,
+                    (d - timedelta(days=60)).isoformat(), (d - timedelta(days=1)).isoformat()) or []
+                matches = [a for a in history if _ca_is_running(a) and
+                    str(a.get("activityName") or "").strip().casefold() == name and
+                    _running.number(a.get("distance")) is not None and 0.8*km <= a["distance"] <= 1.2*km and
+                    a.get("activityId") is not None]
+                if matches:
+                    comparison_activity_id = str(max(matches, key=lambda a: str(a.get("startTimeLocal") or ""))["activityId"])
+    if include_comparison and comparison_activity_id is not None:
+        if _ported_parse_activity_id(comparison_activity_id) == _ported_parse_activity_id(activity_id):
+            raise ValueError("No se puede comparar la actividad consigo misma.")
+        previous = _running_optional(errors, "comparison", _running_core, comparison_activity_id, cp_w, z1_upper, z2_upper)
+        if previous is not None:
+            out["comparison"] = _running.compare(previous, out, True)
+            out["comparison"]["before_context"] = {k: previous.get(k) for k in ("name", "date", "weather_garmin", "source_errors")}
+    if include_comparison and "comparison" not in out:
+        out["comparison"] = None
+    return out
+
+
+# === COMPACT RUNNING ANALYSIS END ===
 
 if __name__ == "__main__":
     _run_server()

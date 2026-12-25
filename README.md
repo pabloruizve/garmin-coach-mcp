@@ -1,6 +1,6 @@
 # Garmin Coach MCP
 
-Servidor MCP que conecta Garmin Connect con Claude y ChatGPT — 141 herramientas, datos en tiempo real · by AlejandrLucena
+Servidor MCP que conecta Garmin Connect con Claude y ChatGPT — 143 herramientas, datos en tiempo real · by AlejandrLucena
 
 ---
 
@@ -247,7 +247,7 @@ El visualizador [garmin-laps](https://github.com/Alejandrlucena/garmin-laps) tie
 
 ---
 
-## Herramientas MCP (141)
+## Herramientas MCP (143)
 
 ### Snapshot y caché
 `get_day_snapshot` · `get_cached_snapshot` · `get_raw_sources` · `refresh_snapshot` · `get_window_rollup`
@@ -283,6 +283,8 @@ El visualizador [garmin-laps](https://github.com/Alejandrlucena/garmin-laps) tie
 `get_user_profile_info`
 
 ### Análisis compacto (datos ya calculados, sin cargar la actividad entera)
+- `get_running_analysis`: análisis integrado de una carrera con comparación y contexto opcionales.
+- `get_running_comparison`: diferencias calculadas entre dos carreras, antes → después.
 - `get_time_in_zones`: tiempo en tus 3 zonas de FC (por defecto 140/165) en un rango, con comparación contra la distribución objetivo.
 - `get_weekly_summary`: km, minutos, carga, sesiones duras, descansos y planificado vs. ejecutado por semana (lunes–domingo).
 - `get_cardiac_drift`: deriva cardiaca (ritmo/FC) de una sesión, 1.ª mitad frente a 2.ª.
@@ -322,9 +324,34 @@ python -m pytest tests -q      # sin red: usan una API de Garmin simulada
 |---------|-------------|
 | `server.py` | Servidor principal — tools MCP + endpoints HTTP |
 | `stryd.py` | Parseo y cálculos de los datos de Stryd del FIT (módulo puro, lo importa `server.py`) |
+| `running_analysis.py` | Cálculos compactos de análisis y comparación de carrera |
 | `tests/` | Tests con `pytest` y una API simulada (herramientas de análisis, portadas, FC de recuperación y Stryd; los de Stryd generan FIT binarios con developer fields) |
 | `login_once.py` | Script para autenticar y generar tokens locales |
 | `requirements.txt` | Dependencias Python |
 | `Dockerfile` | Imagen para desplegar (Easypanel, Docker, VPS) |
 | `.env.example` | Variables de entorno de ejemplo |
 
+
+
+### Análisis compacto de carrera (running)
+
+Dos herramientas de solo lectura para reducir las llamadas MCP y los datos enviados al modelo:
+
+- `get_running_analysis`: una actividad (ID o fecha local; hoy por defecto), resumen Garmin, Stryd, vueltas alineadas, FC de recuperación, zonas personalizadas, deriva, autoevaluación, sesión asociada y contexto opcional. Si hay varias carreras el día solicitado, devuelve candidatos. Por defecto busca la última carrera de nombre idéntico y distancia ±20 % en los 60 días anteriores; se puede pasar un ID de comparación explícito o desactivar la búsqueda.
+- `get_running_comparison`: exactamente dos IDs en orden **antes → después**; diferencias absolutas, relativas, puntos porcentuales y vueltas de tipo/distancia comparables. Los valores ausentes son nulos, nunca ceros inventados.
+
+Ejemplos:
+
+```json
+{"target_date":"2026-12-25","z1_upper":140,"z2_upper":165}
+```
+
+```json
+{"activity_ids":["123","456"],"compare_laps":true}
+```
+
+La CP explícita o la configurada en `STRYD_CP_W` se usa como referencia común **actual**, no como CP histórica. Los tiempos de zonas se calculan sobre registros con FC, ponderados por tiempo y con huecos >3 s que pesan 1 s; se devuelve el denominador y diferencia con el tiempo FIT, ya que el caché no contiene los eventos exactos del temporizador. Las herramientas históricas conservan su propio método de agregación. La deriva no se interpreta como fatiga en series/cuestas. El plan asociado es la versión actual de la biblioteca, no necesariamente la grabada en FIT; si hay discrepancia, verificar con `get_activity_fit_messages`. El calendario no infiere prioridades A/B. Actividades comparables por nombre/distancia no garantizan igualdad de terreno, clima ni esfuerzo.
+
+Se reutiliza el caché FIT decodificado existente de Stryd también para las herramientas de FC/deriva, incluso en carreras sin Stryd, y se evita duplicar descargas simultáneas. No se cachean contextos dinámicos ni métricas dependientes de CP/zona. Las secciones que fallan se indican en `source_errors`; no se confunde un fallo de lectura con ausencia de Stryd.
+
+Para una llamada ligera, usar `include_training_context=false` y/o `include_comparison=false`. No cambia las herramientas existentes ni escribe datos Garmin.
